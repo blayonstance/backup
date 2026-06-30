@@ -1,0 +1,16 @@
+{
+  "name": "suricata-backend",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^17.2.3",
+    "express": "^4.18.2",
+    "express-session": "^1.17.3",
+    "geoip-lite": "^1.4.10",
+    "node-fetch": "^2.7.0"
+  }
+}
