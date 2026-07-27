@@ -7,9 +7,6 @@ import {
   YAxis,
   Tooltip,
   ResponsiveContainer,
-  PieChart,
-  Pie,
-  Cell,
   LineChart,
   Line,
   Legend,
@@ -352,20 +349,41 @@ export default function AlertsView({ events = [], loading, dark = false }) {
           </div>
 
           <div className="flex items-center gap-3">
-            <label className="flex items-center cursor-pointer">
-              <input
-                type="checkbox"
-                checked={deduplicationEnabled}
-                onChange={(e) => {
-                  setDeduplicationEnabled(e.target.checked);
-                  setPage(1);
-                }}
-                className="w-4 h-4 accent-[var(--accent)] rounded"
-              />
-              <span className="ml-2 text-sm font-medium text-[var(--text-secondary)]">
-                Deduplicate
-              </span>
-            </label>
+            <div className="flex bg-[var(--bg)] border border-[var(--border)] rounded-md p-0.5 gap-0.5">
+              {[
+                {
+                  on: true,
+                  label: `Grouped${
+                    deduplicatedData ? ` · ${deduplicatedData.deduplicatedCount}` : ""
+                  }`,
+                },
+                {
+                  on: false,
+                  label: `Raw${
+                    deduplicatedData?.originalCount ?? rawPageData?.total
+                      ? ` · ${(
+                          deduplicatedData?.originalCount ?? rawPageData?.total
+                        ).toLocaleString()}`
+                      : ""
+                  }`,
+                },
+              ].map(({ on, label }) => (
+                <button
+                  key={label}
+                  onClick={() => {
+                    setDeduplicationEnabled(on);
+                    setPage(1);
+                  }}
+                  className={`px-3 py-1 text-xs font-semibold rounded transition font-mono-data ${
+                    deduplicationEnabled === on
+                      ? "bg-[var(--card)] text-[var(--text)] shadow-sm"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
 
             {deduplicationEnabled && (
               <select
@@ -413,11 +431,10 @@ export default function AlertsView({ events = [], loading, dark = false }) {
                 return (
                   <div
                     key={level}
-                    className="bg-[var(--card)] border border-[var(--border)] rounded-lg p-5 border-t-4"
-                    style={{ borderTopColor: color }}
+                    className="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4"
                   >
-                    <div className="flex items-center justify-between mb-2">
-                      <div className="text-xs font-semibold tracking-wide text-[var(--text-muted)] uppercase">
+                    <div className="flex items-center justify-between mb-1">
+                      <div className="text-[10px] font-semibold tracking-[0.12em] text-[var(--text-muted)] uppercase font-mono-data">
                         {level}
                       </div>
                       <Icon className="w-4 h-4" style={{ color }} />
@@ -442,8 +459,8 @@ export default function AlertsView({ events = [], loading, dark = false }) {
                 </h3>
                 <ResponsiveContainer width="100%" height={250}>
                   <LineChart data={timeBuckets}>
-                    <XAxis dataKey="time" stroke="#898781" fontSize={12} />
-                    <YAxis stroke="#898781" fontSize={12} />
+                    <XAxis dataKey="time" stroke={dark ? "#79839b" : "#7a8296"} fontSize={12} />
+                    <YAxis stroke={dark ? "#79839b" : "#7a8296"} fontSize={12} />
                     <Tooltip />
                     <Legend />
                     <Line
@@ -474,50 +491,56 @@ export default function AlertsView({ events = [], loading, dark = false }) {
                 </ResponsiveContainer>
               </div>
 
-              {/* Category Distribution */}
+              {/* Category Distribution -- labeled bars, not a pie: with the
+                  real data's skew (e.g. 2,777 vs 3) pie slices become
+                  invisible slivers, while bars with direct counts stay
+                  readable at any ratio. Widths are relative to the largest
+                  category; a min-width keeps tiny categories visible. */}
               <div className="bg-[var(--card)] border border-[var(--border)] rounded-lg p-5">
-                <h3 className="text-sm font-semibold text-[var(--text)] mb-4">
-                  Alert Categories
-                </h3>
-                <div className="relative">
-                  <ResponsiveContainer width="100%" height={250}>
-                    <PieChart>
-                      <Pie
-                        data={categoryData}
-                        cx="50%"
-                        cy="50%"
-                        innerRadius={62}
-                        outerRadius={88}
-                        stroke="var(--card)"
-                        strokeWidth={2}
-                        dataKey="value"
-                      >
-                        {categoryData.map((entry) => (
-                          <Cell
-                            key={entry.name}
-                            fill={CATEGORY_GROUP_COLOR[entry.name] || CATEGORY_GROUP_COLOR[OTHER_GROUP]}
+                <div className="flex items-baseline justify-between mb-4">
+                  <h3 className="text-sm font-semibold text-[var(--text)]">
+                    Alert Categories
+                  </h3>
+                  <span className="text-xs text-[var(--text-muted)] font-mono-data">
+                    {categoryTotal.toLocaleString()}{" "}
+                    {deduplicationEnabled ? "groups" : "alerts"}
+                  </span>
+                </div>
+                <div className="space-y-3">
+                  {categoryData.map(({ name, value }) => {
+                    const color =
+                      CATEGORY_GROUP_COLOR[name] ||
+                      CATEGORY_GROUP_COLOR[OTHER_GROUP];
+                    const pct = categoryData[0]?.value
+                      ? (value / categoryData[0].value) * 100
+                      : 0;
+                    return (
+                      <div key={name}>
+                        <div className="flex justify-between items-baseline gap-2 mb-1">
+                          <span className="text-xs text-[var(--text-secondary)] truncate">
+                            {name}
+                          </span>
+                          <span className="text-xs font-semibold font-mono-data text-[var(--text)]">
+                            {value.toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="h-2 rounded bg-[var(--bg)] overflow-hidden">
+                          <div
+                            className="h-full rounded"
+                            style={{
+                              width: `max(${pct}%, 3px)`,
+                              backgroundColor: color,
+                            }}
                           />
-                        ))}
-                      </Pie>
-                      <Tooltip />
-                      <Legend
-                        layout="vertical"
-                        align="right"
-                        verticalAlign="middle"
-                        wrapperStyle={{ fontSize: 12, lineHeight: "20px" }}
-                      />
-                    </PieChart>
-                  </ResponsiveContainer>
-                  <div className="absolute inset-0 flex items-center justify-center pointer-events-none pr-[35%]">
-                    <div className="text-center">
-                      <div className="text-2xl font-semibold font-mono-data text-[var(--text)]">
-                        {categoryTotal}
+                        </div>
                       </div>
-                      <div className="text-[10px] uppercase tracking-wide text-[var(--text-muted)]">
-                        {deduplicationEnabled ? "groups" : "alerts"}
-                      </div>
+                    );
+                  })}
+                  {categoryData.length === 0 && (
+                    <div className="text-sm text-[var(--text-muted)] py-6 text-center">
+                      No alerts loaded.
                     </div>
-                  </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -529,8 +552,8 @@ export default function AlertsView({ events = [], loading, dark = false }) {
               </h3>
               <ResponsiveContainer width="100%" height={250}>
                 <BarChart data={topSources}>
-                  <XAxis dataKey="ip" stroke="#898781" fontSize={12} />
-                  <YAxis stroke="#898781" fontSize={12} />
+                  <XAxis dataKey="ip" stroke={dark ? "#79839b" : "#7a8296"} fontSize={12} />
+                  <YAxis stroke={dark ? "#79839b" : "#7a8296"} fontSize={12} />
                   <Tooltip />
                   <Bar
                     dataKey="count"
@@ -617,8 +640,8 @@ export default function AlertsView({ events = [], loading, dark = false }) {
 
               <ResponsiveContainer width="100%" height={200}>
                 <LineChart data={timeBuckets}>
-                  <XAxis dataKey="time" stroke="#898781" fontSize={12} />
-                  <YAxis stroke="#898781" fontSize={12} />
+                  <XAxis dataKey="time" stroke={dark ? "#79839b" : "#7a8296"} fontSize={12} />
+                  <YAxis stroke={dark ? "#79839b" : "#7a8296"} fontSize={12} />
                   <Tooltip />
                   <Legend />
                   <Line
@@ -655,6 +678,7 @@ export default function AlertsView({ events = [], loading, dark = false }) {
                 <table className="min-w-full divide-y divide-[var(--border)]">
                   <thead className="bg-[var(--bg)]">
                     <tr>
+                      <th className="w-1 p-0"></th>
                       {deduplicationEnabled && (
                         <th className="px-4 py-3 text-left text-xs font-medium uppercase text-[var(--text-muted)] w-8"></th>
                       )}
@@ -709,6 +733,14 @@ export default function AlertsView({ events = [], loading, dark = false }) {
                                 : "hover:bg-[var(--bg)]"
                             }`}
                           >
+                            {/* Severity stripe -- row state readable at a
+                                glance without parsing the pill text */}
+                            <td
+                              className="w-1 p-0"
+                              style={{
+                                backgroundColor: STATUS_COLORS[riskLevel],
+                              }}
+                            ></td>
                             {/* Expand/Collapse Button */}
                             {deduplicationEnabled && (
                               <td className="px-4 py-3">
@@ -765,14 +797,22 @@ export default function AlertsView({ events = [], loading, dark = false }) {
                               {new Date(alert.timestamp).toLocaleString()}
                             </td>
                             <td className="px-4 py-3">
-                              <span
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-semibold"
-                                style={{
-                                  color: STATUS_COLORS[riskLevel],
-                                  backgroundColor: `${STATUS_COLORS[riskLevel]}1a`,
-                                }}
-                              >
-                                {riskLevel}
+                              <span className="inline-flex items-center gap-1.5">
+                                <span
+                                  className="text-sm font-semibold font-mono-data"
+                                  style={{ color: STATUS_COLORS[riskLevel] }}
+                                >
+                                  {riskScore}
+                                </span>
+                                <span
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold tracking-wide"
+                                  style={{
+                                    color: STATUS_COLORS[riskLevel],
+                                    backgroundColor: `${STATUS_COLORS[riskLevel]}1a`,
+                                  }}
+                                >
+                                  {riskLevel}
+                                </span>
                               </span>
                             </td>
                             <td
@@ -795,7 +835,7 @@ export default function AlertsView({ events = [], loading, dark = false }) {
                           {isExpanded && allAlerts.length > 0 && (
                             <tr>
                               <td
-                                colSpan="8"
+                                colSpan="9"
                                 className="px-4 py-4 bg-[var(--bg)]"
                               >
                                 <div className="ml-8">
