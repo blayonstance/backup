@@ -1,12 +1,25 @@
 import React from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 
-const TABS = [
-  { id: "alerts", label: "Alerts", route: "/alerts" },
-  { id: "settings", label: "Settings", route: "/settings" },
+// Lean two-group rail (2026-07 redesign): protocol event types are reached
+// through search facets rather than one nav entry per view, so the rail only
+// lists real, routed pages. Anomaly/Stats/Search stay out until their views
+// are actual pages instead of raw-JSON stubs.
+const GROUPS = [
+  {
+    label: "Explore",
+    tabs: [
+      { id: "alerts", label: "Alerts", route: "/alerts", countKey: "alerts" },
+      { id: "fastlog", label: "Fast log", route: "/fastlog" },
+    ],
+  },
+  {
+    label: "System",
+    tabs: [{ id: "settings", label: "Settings", route: "/settings" }],
+  },
 ];
 
-export default function Sidebar({ open = false, onClose }) {
+export default function Sidebar({ open = false, onClose, counts = {} }) {
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -24,28 +37,47 @@ export default function Sidebar({ open = false, onClose }) {
           open ? "translate-x-0" : "-translate-x-full"
         } md:translate-x-0`}
       >
-        <div className="space-y-1">
-          {TABS.map((t) => {
-            const active = location.pathname === t.route;
+        {GROUPS.map((group) => (
+          <div key={group.label} className="mb-5">
+            <h4 className="px-3 mb-1.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--text-muted)] font-mono-data">
+              {group.label}
+            </h4>
+            <div className="space-y-1">
+              {group.tabs.map((t) => {
+                const active = location.pathname === t.route;
+                const count = t.countKey ? counts[t.countKey] : undefined;
 
-            return (
-              <button
-                key={t.id}
-                onClick={() => {
-                  navigate(t.route);
-                  onClose?.();
-                }}
-                className={`w-full text-left px-3 py-2 rounded-md text-sm font-medium transition ${
-                  active
-                    ? "bg-[var(--accent)]/10 text-[var(--accent)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg)]"
-                }`}
-              >
-                {t.label}
-              </button>
-            );
-          })}
-        </div>
+                return (
+                  <button
+                    key={t.id}
+                    onClick={() => {
+                      navigate(t.route);
+                      onClose?.();
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 text-left px-3 py-2 rounded-md text-sm font-medium transition ${
+                      active
+                        ? "bg-[var(--accent)]/10 text-[var(--accent)]"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--bg)]"
+                    }`}
+                  >
+                    <span>{t.label}</span>
+                    {count != null && (
+                      <span
+                        className={`text-[11px] font-mono-data tabular-nums ${
+                          active
+                            ? "text-[var(--accent)]"
+                            : "text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {count.toLocaleString()}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
       </div>
     </>
   );

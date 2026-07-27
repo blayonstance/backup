@@ -2,15 +2,20 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Cool-slate neutrals biased toward the blue accent (2026-07 redesign) --
+   surfaces shifted from warm gray to blue-black so the accent, status
+   colors, and chart palette all sit on a ground that shares their hue
+   family. Chart/status hexes were re-validated against the new dark
+   surface (#131824) with the dataviz palette validator. */
 :root {
-    --bg: #f9f9f7;
-    --card: #fcfcfb;
-    --text: #0b0b0b;
+    --bg: #f4f6f9;
+    --card: #ffffff;
+    --text: #131722;
 
-    --text-secondary: #52514e;
-    --text-muted: #898781;
-    --border: rgba(11, 11, 11, 0.1);
-    --gridline: #e1e0d9;
+    --text-secondary: #4a5264;
+    --text-muted: #7a8296;
+    --border: rgba(19, 25, 40, 0.12);
+    --gridline: #e1e5ec;
 
     --accent: #2a78d6;
     --accent-strong: #184f95;
@@ -31,14 +36,14 @@
 }
 
 .dark {
-    --bg: #0d0d0d;
-    --card: #1a1a19;
-    --text: #ffffff;
+    --bg: #0b0e14;
+    --card: #131824;
+    --text: #e8ecf4;
 
-    --text-secondary: #c3c2b7;
-    --text-muted: #898781;
-    --border: rgba(255, 255, 255, 0.1);
-    --gridline: #2c2c2a;
+    --text-secondary: #aeb6c8;
+    --text-muted: #79839b;
+    --border: rgba(147, 165, 200, 0.16);
+    --gridline: #232b3d;
 
     --accent: #3987e5;
     --accent-strong: #86b6ef;
@@ -65,5 +70,6 @@ body {
 }
 
 .font-mono-data {
+    font-family: ui-monospace, 'SF Mono', 'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas, monospace;
     font-variant-numeric: tabular-nums;
 }

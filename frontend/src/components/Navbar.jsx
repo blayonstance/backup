@@ -21,7 +21,7 @@ export default function Navbar({ onRefresh, onToggleDark, dark, onLogout, onMenu
             <h1 className="text-base font-semibold text-[var(--text)] leading-tight tracking-tight truncate">
               Suricata SOC
             </h1>
-            <p className="text-xs text-[var(--text-muted)] leading-tight truncate hidden sm:block">
+            <p className="text-[10px] uppercase tracking-[0.12em] font-mono-data text-[var(--text-muted)] leading-tight truncate hidden sm:block">
               Network Intrusion Detection
             </p>
           </div>

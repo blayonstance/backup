@@ -30,6 +30,7 @@ const ALL_ALERTS_FETCH_SIZE = 10000;
 export default function App() {
   const [loading, setLoading] = useState(false);
   const [events, setEvents] = useState({});
+  const [alertTotal, setAlertTotal] = useState(null);
   const [dark, setDark] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -79,6 +80,7 @@ export default function App() {
         pageSize: ALL_ALERTS_FETCH_SIZE,
       });
       setEvents({ alert: data?.alerts || [] });
+      setAlertTotal(data?.total ?? null);
       console.log(`✅ Loaded ${data?.alerts?.length ?? 0} of ${data?.total ?? "?"} alerts`);
     } catch (err) {
       console.error("❌ Load error", err);
@@ -127,7 +129,11 @@ export default function App() {
       />
 
       <div className="flex">
-        <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
+        <Sidebar
+          open={sidebarOpen}
+          onClose={() => setSidebarOpen(false)}
+          counts={{ alerts: alertTotal }}
+        />
 
         <main className="flex-1 min-w-0 p-4 sm:p-6 overflow-y-auto h-[calc(100vh-64px)]">
           {loading && (
