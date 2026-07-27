@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useEffect } from "react";
-import { useLocation } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 import {
   BarChart,
   Bar,
@@ -20,7 +20,6 @@ import {
   getRiskLevel,
 } from "./lib/severity";
 import { fetchAlertsPage, fetchDeduplicatedAlerts } from "./lib/api";
-import ForensicsDetails from "./ForensicsDetails";
 import { CATEGORY_GROUPS, OTHER_GROUP, getCategoryGroup } from "./lib/categoryLabels";
 
 // Fixed categorical order — never reassigned by rank, see dataviz palette.
@@ -110,6 +109,7 @@ export default function AlertsView({ events = [], loading, dark = false }) {
     [OTHER_GROUP]: "#898781", // muted/axis token -- "Other" isn't a themed identity
   };
 
+  const navigate = useNavigate();
   const location = useLocation();
 
   const [activeView, setActiveView] = useState(
@@ -129,11 +129,6 @@ export default function AlertsView({ events = [], loading, dark = false }) {
   // docs/alerts-oom-blank-screen-todo.md).
   const [rawPageData, setRawPageData] = useState(null);
   const [selectedAlert, setSelectedAlert] = useState(null);
-  // Query string for the forensics slide-over. Opening detail no longer
-  // navigates away from /alerts, so the table's page/scroll/filter state
-  // survives for free (the highlight-on-return machinery still handles the
-  // routed /forensics deep-link case).
-  const [forensicsQuery, setForensicsQuery] = useState(null);
   const [expandedRows, setExpandedRows] = useState(new Set()); // ✨ NEW: track expanded rows
   const [page, setPage] = useState(location.state?.page || 1);
   const [highlightKey, setHighlightKey] = useState(
@@ -334,20 +329,17 @@ export default function AlertsView({ events = [], loading, dark = false }) {
     const timestamp = actualAlert.timestamp
       ? `&timestamp=${encodeURIComponent(actualAlert.timestamp)}`
       : "";
-    setForensicsQuery(
-      `?signature=${signature}&src=${src}&dest=${dest}${flowId}${timestamp}`
+    navigate(
+      `/forensics?signature=${signature}&src=${src}&dest=${dest}${flowId}${timestamp}`,
+      {
+        state: {
+          activeView,
+          page,
+          highlightKey: getAlertKey(alert),
+        },
+      }
     );
   };
-
-  // Escape closes the forensics drawer.
-  useEffect(() => {
-    if (!forensicsQuery) return;
-    const onKey = (e) => {
-      if (e.key === "Escape") setForensicsQuery(null);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [forensicsQuery]);
 
   return (
     <div className="min-h-screen">
@@ -1039,23 +1031,6 @@ export default function AlertsView({ events = [], loading, dark = false }) {
           </>
         )}
       </div>
-
-      {/* Forensics slide-over drawer */}
-      {forensicsQuery && (
-        <div className="fixed inset-0 z-50 flex justify-end">
-          <div
-            className="absolute inset-0 bg-black/50"
-            onClick={() => setForensicsQuery(null)}
-          />
-          <div className="relative w-full max-w-4xl h-full bg-[var(--bg)] shadow-2xl overflow-y-auto">
-            <ForensicsDetails
-              dark={dark}
-              search={forensicsQuery}
-              onClose={() => setForensicsQuery(null)}
-            />
-          </div>
-        </div>
-      )}
 
       {/* Alert Details Modal */}
       {selectedAlert && (
