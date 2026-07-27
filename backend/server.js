@@ -4,7 +4,18 @@ import cors from "cors";
 import fetch from "node-fetch";
 import geoip from "geoip-lite";
 import dotenv from "dotenv";
+import session from "express-session";
 import { exec } from "child_process";
+import {
+  adminExists,
+  readAdmin,
+  createAdmin,
+  verifyPassword,
+  updateAdminSettings,
+} from "./admin.js";
+import { initAlertMonitor } from "./alertMonitor.js";
+import { sendAlertEmail, buildTestEmail } from "./mailer.js";
+import { getCachedEvents, watchEveFile } from "./eventsCache.js";
 
 dotenv.config();
 
@@ -13,14 +24,271 @@ const app = express();
 app.use(cors({ origin: "http://localhost:5173", credentials: true }));
 app.use(express.json());
 
-const EVE_PATH = "C:\\Users\\bhell\\Documents\\all_old_alerts.json";
-const FAST_LOG_PATH = "c:\\Users\\bhell\\Documents\\fast.log";
+app.use(
+  session({
+    secret: process.env.SESSION_SECRET,
+    resave: false,
+    saveUninitialized: false,
+    cookie: {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: false, // set true once this is served over HTTPS
+      maxAge: 8 * 60 * 60 * 1000, // 8 hours
+    },
+  })
+);
 
-let eventsCache = null;
-let cacheTimestamp = null;
-let fileWatcher = null;
+function requireAuth(req, res, next) {
+  if (req.session?.authenticated) return next();
+  res.status(401).json({ error: "Not authenticated" });
+}
 
-const CACHE_DURATION = 5000;
+/* ─────────────────────────────────────────────────────────────
+   ADMIN ACCOUNT / AUTH
+────────────────────────────────────────────────────────────── */
+
+app.get("/api/admin/exists", (req, res) => {
+  res.json({ exists: adminExists() });
+});
+
+app.post("/api/admin/setup", (req, res) => {
+  if (adminExists()) {
+    return res.status(409).json({ ok: false, error: "Admin account already exists" });
+  }
+  const { username, password, email } = req.body || {};
+  if (!username || !password || !email) {
+    return res.status(400).json({ ok: false, error: "username, password, and email are required" });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ ok: false, error: "Password must be at least 8 characters" });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ ok: false, error: "Invalid email address" });
+  }
+
+  createAdmin({ username, password, email });
+  req.session.authenticated = true;
+  req.session.username = username;
+  res.json({ ok: true });
+});
+
+app.post("/api/login", (req, res) => {
+  if (!adminExists()) {
+    return res.status(400).json({ ok: false, error: "No admin account has been set up yet" });
+  }
+  const { username, password } = req.body || {};
+  const admin = readAdmin();
+
+  if (username !== admin.username || !verifyPassword(password || "", admin)) {
+    return res.json({ ok: false, error: "Invalid credentials" });
+  }
+
+  req.session.authenticated = true;
+  req.session.username = admin.username;
+  res.json({ ok: true });
+});
+
+app.post("/api/logout", (req, res) => {
+  req.session.destroy(() => res.json({ ok: true }));
+});
+
+app.get("/api/session", (req, res) => {
+  if (!req.session?.authenticated) return res.json({ authenticated: false });
+  const admin = readAdmin();
+  res.json({
+    authenticated: true,
+    username: req.session.username,
+    email: admin?.email || null,
+  });
+});
+
+app.get("/api/admin/settings", requireAuth, (req, res) => {
+  const admin = readAdmin();
+  res.json({
+    username: admin.username,
+    email: admin.email,
+    digestIntervalMinutes: admin.digestIntervalMinutes,
+  });
+});
+
+app.put("/api/admin/settings", requireAuth, (req, res) => {
+  const { email, digestIntervalMinutes } = req.body || {};
+  const updates = {};
+
+  if (email !== undefined) {
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ ok: false, error: "Invalid email address" });
+    }
+    updates.email = email;
+  }
+
+  if (digestIntervalMinutes !== undefined) {
+    const n = Number(digestIntervalMinutes);
+    if (!Number.isFinite(n) || n < 1 || n > 1440) {
+      return res.status(400).json({
+        ok: false,
+        error: "Digest interval must be between 1 and 1440 minutes",
+      });
+    }
+    updates.digestIntervalMinutes = n;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).json({ ok: false, error: "Nothing to update" });
+  }
+
+  const admin = updateAdminSettings(updates);
+  res.json({
+    ok: true,
+    email: admin.email,
+    digestIntervalMinutes: admin.digestIntervalMinutes,
+  });
+});
+
+// Lets the Settings page verify the Gmail app-password + notification
+// address actually work, without waiting on a real detection to trigger
+// alertMonitor.js's scan loop.
+app.post("/api/admin/test-email", requireAuth, async (req, res) => {
+  const admin = readAdmin();
+  if (!admin?.email) {
+    return res.status(400).json({
+      ok: false,
+      error: "Set and save a notification email above first",
+    });
+  }
+
+  const { subject, html } = buildTestEmail();
+  const result = await sendAlertEmail({ to: admin.email, subject, html });
+  res.json(result);
+});
+
+const EVE_PATH = "/home/meeyyabello/logs/eve.json";
+const FAST_LOG_PATH = "/home/meeyyabello/logs/fast.log";
+
+/* ─────────────────────────────────────────────────────────────
+   THREAT INTEL ENRICHMENT (CVE / MITRE ATT&CK / exploit refs)
+────────────────────────────────────────────────────────────── */
+
+const CWE_ATTACK_MAP = JSON.parse(
+  fs.readFileSync(new URL("./data/cwe-attack-map.json", import.meta.url))
+);
+const CATEGORY_ATTACK_MAP = JSON.parse(
+  fs.readFileSync(new URL("./data/category-attack-map.json", import.meta.url))
+);
+
+const cveCache = new Map(); // cveId -> { data, cachedAt }
+const CVE_CACHE_TTL = 48 * 60 * 60 * 1000; // NVD data is near-static
+const NVD_API_KEY = process.env.NVD_API_KEY;
+
+function normalizeCveId(raw) {
+  if (!raw) return null;
+  const id = String(raw).toUpperCase().replace(/_/g, "-").trim();
+  return /^CVE-\d{4}-\d{4,}$/.test(id) ? id : null;
+}
+
+function mapCwesToAttack(cweIds) {
+  const seen = new Set();
+  const out = [];
+  for (const cwe of cweIds) {
+    const techniques = CWE_ATTACK_MAP[cwe];
+    if (!techniques) continue;
+    for (const t of techniques) {
+      if (seen.has(t.id)) continue;
+      seen.add(t.id);
+      out.push({ ...t, source: "cwe-capec", via: cwe });
+    }
+  }
+  return out;
+}
+
+function mapCategoryToAttack(category) {
+  if (!category) return [];
+  const techniques = CATEGORY_ATTACK_MAP[category];
+  if (!techniques) return [];
+  return techniques.map((t) => ({ ...t, source: "keyword-fallback", via: category }));
+}
+
+function mergeAttackTechniques(cweTechniques, categoryTechniques) {
+  const seen = new Set(cweTechniques.map((t) => t.id));
+  const merged = [...cweTechniques];
+  for (const t of categoryTechniques) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    merged.push(t);
+  }
+  return merged;
+}
+
+async function fetchCveFromNvd(cveId) {
+  const cached = cveCache.get(cveId);
+  if (cached && Date.now() - cached.cachedAt < CVE_CACHE_TTL) {
+    return { ...cached.data, cached: true };
+  }
+
+  const url = `https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(
+    cveId
+  )}`;
+  const headers = NVD_API_KEY ? { apiKey: NVD_API_KEY } : {};
+  const resp = await fetch(url, { headers });
+
+  if (!resp.ok) {
+    throw new Error(`NVD responded ${resp.status}`);
+  }
+
+  const json = await resp.json();
+  const item = json?.vulnerabilities?.[0]?.cve;
+  if (!item) {
+    throw new Error("CVE not found in NVD");
+  }
+
+  const description =
+    item.descriptions?.find((d) => d.lang === "en")?.value || null;
+
+  const metrics =
+    item.metrics?.cvssMetricV31?.[0] ||
+    item.metrics?.cvssMetricV30?.[0] ||
+    item.metrics?.cvssMetricV2?.[0] ||
+    null;
+  const cvss = metrics
+    ? {
+        score: metrics.cvssData?.baseScore ?? null,
+        severity: metrics.cvssData?.baseSeverity || metrics.baseSeverity || null,
+        vector: metrics.cvssData?.vectorString || null,
+      }
+    : null;
+
+  const cweIds = [
+    ...new Set(
+      (item.weaknesses || [])
+        .flatMap((w) => w.description || [])
+        .filter((d) => d.lang === "en")
+        .map((d) => d.value)
+        .filter((v) => /^CWE-\d+$/.test(v))
+    ),
+  ];
+
+  const references = { patches: [], advisories: [], exploits: [] };
+  for (const ref of item.references || []) {
+    const tags = (ref.tags || []).map((t) => t.toLowerCase());
+    const entry = { url: ref.url, source: ref.source || null };
+    if (tags.includes("patch")) references.patches.push(entry);
+    else if (tags.includes("vendor advisory") || tags.includes("third party advisory"))
+      references.advisories.push(entry);
+    if (tags.includes("exploit")) references.exploits.push(entry);
+  }
+
+  const data = {
+    cve: cveId,
+    description,
+    cvss,
+    cweIds,
+    references,
+    published: item.published || null,
+  };
+
+  cveCache.set(cveId, { data, cachedAt: Date.now() });
+  return { ...data, cached: false };
+}
 
 /* ─────────────────────────────────────────────────────────────
    FLOW-AWARE DEDUPLICATION ENGINE
@@ -42,13 +310,17 @@ function createAlertKey(event, groupingMode = "flow") {
 
   switch (groupingMode) {
     case "flow":
-      // Each unique flow is treated separately (RECOMMENDED FOR SECURITY MONITORING)
-      // Shows distinct attack sessions/connections
+      // Each unique flow (connection/session) is treated separately.
+      // Note: floods and repeated attack attempts often open a new
+      // flow_id per packet/attempt, so this mode can barely deduplicate
+      // them at all. Use it when you want per-session drill-down instead.
       return `${signature}|${srcIp}|${destIp}|${destPort}|${flowId}`;
 
     case "signature":
-      // Group all alerts with same attack pattern together
-      // Best for high-level overview in very noisy environments
+      // Group all alerts with same attack pattern, source, and destination
+      // together, regardless of how many connections/flow_ids it spans
+      // (RECOMMENDED - correctly collapses floods/repeated attempts from
+      // the same source into a single row instead of one row per packet)
       return `${signature}|${srcIp}|${destIp}|${destPort}`;
 
     case "hybrid":
@@ -61,26 +333,32 @@ function createAlertKey(event, groupingMode = "flow") {
 }
 
 /**
- * Deduplicate alerts with flow awareness
+ * Deduplicate alerts with flow awareness.
+ *
+ * This groups ALL alerts matching a key together regardless of how long ago
+ * they occurred -- it used to also drop any alert more than `timeWindowMinutes`
+ * (default 60) older than the single most recent alert in the whole input
+ * array, which was silent and severe: against a static/historical eve.json
+ * spanning many hours, that left ~1% of alerts eligible for grouping at all
+ * (whichever slice happened to fall in the last hour of the dataset), making
+ * severities that don't appear in that narrow slice look like they'd been
+ * filtered out by deduplication itself. Deduplication should only collapse
+ * repeat occurrences of the same alert -- it shouldn't implicitly drop alerts
+ * by age (or, as a side effect, by whatever severities happen to cluster in
+ * that age range).
  */
 function deduplicateAlerts(alerts, options = {}) {
   const {
-    timeWindowMinutes = 60,
     groupingMode = "flow", // 'flow', 'signature', or 'hybrid'
   } = options;
 
   if (!Array.isArray(alerts) || alerts.length === 0) return [];
 
   const groups = new Map();
-  const now = Date.now();
-  const timeWindow = timeWindowMinutes * 60 * 1000;
 
   alerts.forEach((alert) => {
     const key = createAlertKey(alert, groupingMode);
     if (!key) return;
-
-    const alertTime = new Date(alert.timestamp).getTime();
-    if (now - alertTime > timeWindow) return;
 
     if (!groups.has(key)) {
       groups.set(key, {
@@ -144,23 +422,40 @@ function getAttackPattern(firstSeen, lastSeen, count) {
 }
 
 function getEnhancedSeverity(aggregatedAlert) {
-  const { count, firstSeen, lastSeen, flowCount = 1 } = aggregatedAlert;
-  const frequency = calculateFrequency(firstSeen, lastSeen, count);
-
-  // Multiple flows = coordinated attack = more severe
-  if (flowCount > 10 && frequency > 5) return "CRITICAL";
-  if (flowCount > 5 && frequency > 3) return "HIGH";
-
-  if (frequency > 10 || count > 100) return "CRITICAL";
-  if (frequency > 5 || count > 50) return "HIGH";
-  if (count > 10) return "MEDIUM";
-  return "LOW";
+  // Severity must be strictly a function of the underlying alert's real
+  // severity (alert.severity, via calculateRiskScore/getRiskLevel called
+  // with no frequency/flowCount args) so it's identical to how the raw/
+  // ungrouped view scores that same alert. Every alert folded into a given
+  // group shares one signature/src/dest/port key and, empirically, one
+  // alert.severity value, so this is lossless per group.
+  //
+  // Earlier versions passed count/flowCount into calculateRiskScore to
+  // boost a group's score for repeated/coordinated attacks. That felt
+  // reasonable but broke the invariant that dedup only changes grouping,
+  // not severity: it could push a group's label (e.g. to CRITICAL) above
+  // what any individual raw alert in it would ever score, so toggling
+  // dedup off made that severity's count drop -- even after the first fix
+  // for this bug, which removed the frequency-only bucketing but still
+  // left this smaller frequency-boost-based drift (verified: weighting
+  // each group's severity by its count reconciles exactly against the raw
+  // per-alert severity counts only once the boost is removed entirely).
+  // The frequency/flow multiplier is still a legitimate "how urgent is
+  // this" signal -- it's exposed separately via the riskScore field
+  // (calculateRiskScore(representativeAlert, count, flowCount)), which
+  // does not claim to be "severity".
+  const { representativeAlert } = aggregatedAlert;
+  return getRiskLevel(calculateRiskScore(representativeAlert));
 }
 
 /* ─────────────────────────────────────────────────────────────
    RISK SCORING ENGINE
 ────────────────────────────────────────────────────────────── */
 
+// Fallback only -- crude keyword guess at attack impact from the free-text
+// signature, used when a rule doesn't carry the metadata below. Real ET/
+// Suricata rules attach alert.metadata.signature_severity, which is an
+// actual severity judgment from the rule authors (not a guess), so that's
+// checked first in getImpactScore.
 const IMPACT_SCORES = {
   trojan: 0.9,
   malware: 0.9,
@@ -176,7 +471,28 @@ const IMPACT_SCORES = {
   default: 0.5,
 };
 
-function getImpactScore(signature) {
+// alert.metadata.signature_severity, when present, is how the rule authors
+// themselves rate impact -- e.g. an actual CVE-2014-6271 (Shellshock)
+// exploit *attempt* is tagged "Major", while a passive "server responded
+// with a vulnerable OpenSSH version" banner notice is tagged
+// "Informational", even though both can carry the same alert.severity.
+// Keyword-matching the signature text alone can't tell those apart (neither
+// contains words like "exploit"), which was letting an active RCE attempt
+// and a passive version banner land in the same MEDIUM bucket.
+const SIGNATURE_SEVERITY_IMPACT = {
+  critical: 1.0,
+  major: 0.9,
+  moderate: 0.6,
+  minor: 0.35,
+  informational: 0.2,
+};
+
+function getImpactScore(signature, metadata) {
+  const sigSeverity = metadata?.signature_severity?.[0]?.toLowerCase();
+  if (sigSeverity && sigSeverity in SIGNATURE_SEVERITY_IMPACT) {
+    return SIGNATURE_SEVERITY_IMPACT[sigSeverity];
+  }
+
   const sig = signature.toLowerCase();
   for (const [key, score] of Object.entries(IMPACT_SCORES)) {
     if (sig.includes(key)) return score;
@@ -189,9 +505,10 @@ function calculateRiskScore(event, frequency = 1, flowCount = 1) {
 
   const severity = event.alert?.severity ?? 3;
   const signature = event.alert?.signature || "";
+  const metadata = event.alert?.metadata;
 
   const severityWeight = severity === 1 ? 1.0 : severity === 2 ? 0.7 : 0.4;
-  const impact = getImpactScore(signature);
+  const impact = getImpactScore(signature, metadata);
   const confidence = 0.85;
   const freqMultiplier = Math.min(1 + Math.log10(frequency) / 2, 2.0);
 
@@ -199,13 +516,21 @@ function calculateRiskScore(event, frequency = 1, flowCount = 1) {
   const flowMultiplier =
     flowCount > 1 ? Math.min(1 + Math.log10(flowCount) / 3, 1.5) : 1.0;
 
-  const riskScore =
+  let riskScore =
     severityWeight *
     impact *
     confidence *
     freqMultiplier *
     flowMultiplier *
     100;
+
+  // A rule tagged CISA_KEV means CISA has confirmed this vulnerability is
+  // being actively exploited in the wild -- an unambiguous critical signal
+  // that shouldn't depend on the rest of the formula clearing the CRITICAL
+  // threshold on its own.
+  const tags = (metadata?.tag || []).map((t) => t.toLowerCase());
+  if (tags.includes("cisa_kev")) riskScore = Math.max(riskScore, 90);
+
   return Math.min(Math.round(riskScore), 100);
 }
 
@@ -220,49 +545,6 @@ function getRiskLevel(score) {
    FILE OPERATIONS
 ────────────────────────────────────────────────────────────── */
 
-function loadEventsFromFile() {
-  try {
-    const data = fs.readFileSync(EVE_PATH, "utf8");
-    return data
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => {
-        try {
-          return JSON.parse(line);
-        } catch {
-          return null;
-        }
-      })
-      .filter(Boolean);
-  } catch (err) {
-    console.error("❌ Error reading eve.json:", err);
-    return [];
-  }
-}
-
-function getCachedEvents() {
-  const now = Date.now();
-  if (eventsCache && now - cacheTimestamp < CACHE_DURATION) {
-    return eventsCache;
-  }
-  eventsCache = loadEventsFromFile();
-  cacheTimestamp = now;
-  return eventsCache;
-}
-
-function watchEveFile() {
-  try {
-    if (fileWatcher) fileWatcher.close();
-    fileWatcher = fs.watch(EVE_PATH, () => {
-      eventsCache = null;
-      cacheTimestamp = null;
-      console.log("📝 eve.json updated → cache invalidated");
-    });
-  } catch (err) {
-    console.log("Couldn't watch eve.json:", err);
-  }
-}
-
 watchEveFile();
 
 function parseFastLog() {
@@ -271,22 +553,27 @@ function parseFastLog() {
     return lines
       .filter((l) => l.includes("[**]"))
       .map((line) => {
-        const parts = line.split("  [**] ");
-        const [timestamp, rest] = parts;
-        const [sigAndRule, ipStr] = rest.split(" [**] ");
-        const signature = sigAndRule.trim();
-        const [src, dest] = ipStr.split(" -> ");
-        const [src_ip, src_port] = src.split(":");
-        const [dest_ip, dest_port] = dest.split(":");
-        return {
-          timestamp: timestamp.trim(),
-          signature,
-          src_ip,
-          src_port,
-          dest_ip,
-          dest_port,
-        };
-      });
+        try {
+          const [timestamp, rest] = line.split("  [**] ");
+          const [sigAndRule, ipStr] = rest.split(" [**] ");
+          const signature = sigAndRule.trim();
+          if (!ipStr.includes(" -> ")) return null;
+          const [src, dest] = ipStr.split(" -> ");
+          const [src_ip, src_port] = src.split(":");
+          const [dest_ip, dest_port] = dest.split(":");
+          return {
+            timestamp: timestamp.trim(),
+            signature,
+            src_ip,
+            src_port,
+            dest_ip,
+            dest_port,
+          };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
   } catch (err) {
     console.error("FAST.LOG parse error:", err.message);
     return [];
@@ -305,12 +592,33 @@ app.use((req, res, next) => {
 app.get("/api/health", (req, res) => res.json({ ok: true }));
 
 // MAIN ALERTS ENDPOINT WITH FLOW-AWARE DEDUPLICATION
-app.get("/api/alerts", (req, res) => {
+app.get("/api/alerts", requireAuth, (req, res) => {
   const events = getCachedEvents();
   const type = req.query.event_type;
   const deduplicate = req.query.deduplicate === "true";
   const timeWindow = parseInt(req.query.timeWindow) || 60;
-  const groupingMode = req.query.groupingMode || "flow"; // 'flow', 'signature', 'hybrid'
+  // 'signature' collapses every occurrence of the same alert type from the
+  // same source to the same destination into one row (correct for floods/
+  // repeated attempts, where each packet/attempt gets its own flow_id).
+  // 'flow' only collapses within a single connection - use it when you
+  // specifically want per-session drill-down instead.
+  const groupingMode = req.query.groupingMode || "signature"; // 'flow', 'signature', 'hybrid'
+
+  // Hard cap regardless of what the client asks for -- this is the backstop
+  // against ever again returning the whole eve.json in one response (see
+  // docs/alerts-oom-blank-screen-todo.md). 10,000 is generous on purpose:
+  // alert-type events are a small fraction of eve.json's total volume (3,041
+  // of 244,051 events today, ~3MB of JSON) -- the OOM-causing case was always
+  // the full *all-event-type* dump (159MB+), not a large alert-only response.
+  // The Overview tab's stats need the complete alert set to stay consistent
+  // with the deduplicated view (which already reflects everything), so this
+  // cap needs to comfortably clear real alert volumes, not just one table page.
+  const MAX_PAGE_SIZE = 10000;
+  const page = Math.max(parseInt(req.query.page) || 1, 1);
+  const pageSize = Math.min(
+    Math.max(parseInt(req.query.pageSize) || 20, 1),
+    MAX_PAGE_SIZE
+  );
 
   let filtered = type ? events.filter((e) => e.event_type === type) : events;
 
@@ -351,15 +659,32 @@ app.get("/api/alerts", (req, res) => {
     });
   }
 
-  res.json(filtered);
+  // Most-recent-first, paginated -- this replaces the old behavior of
+  // dumping the entire matched array (previously the entire eve.json when
+  // no event_type was given) in one response. See
+  // docs/alerts-oom-blank-screen-todo.md for why that OOM'd the backend.
+  const sorted = [...filtered].sort(
+    (a, b) => new Date(b.timestamp) - new Date(a.timestamp)
+  );
+  const total = sorted.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const start = (page - 1) * pageSize;
+
+  res.json({
+    page,
+    pageSize,
+    total,
+    totalPages,
+    alerts: sorted.slice(start, start + pageSize),
+  });
 });
 
 // DEDICATED DEDUPLICATION ENDPOINT WITH FLOW INFO
-app.get("/api/alerts-deduplicated", (req, res) => {
+app.get("/api/alerts-deduplicated", requireAuth, (req, res) => {
   const events = getCachedEvents();
   const alerts = events.filter((e) => e.event_type === "alert");
   const timeWindow = parseInt(req.query.timeWindow) || 60;
-  const groupingMode = req.query.groupingMode || "flow";
+  const groupingMode = req.query.groupingMode || "signature";
 
   const deduplicated = deduplicateAlerts(alerts, {
     timeWindowMinutes: timeWindow,
@@ -421,7 +746,7 @@ app.get("/api/alerts-deduplicated", (req, res) => {
 });
 
 // ALERT DETAIL WITH FLOW INFORMATION
-app.get("/api/alert-detail/:timestamp", (req, res) => {
+app.get("/api/alert-detail/:timestamp", requireAuth, (req, res) => {
   const events = getCachedEvents();
   const targetTime = decodeURIComponent(req.params.timestamp);
   const event = events.find((e) => e.timestamp === targetTime);
@@ -478,7 +803,7 @@ app.get("/api/alert-detail/:timestamp", (req, res) => {
 });
 
 // Dashboard Summary
-app.get("/api/dashboard-summary", (req, res) => {
+app.get("/api/dashboard-summary", requireAuth, (req, res) => {
   const events = getCachedEvents();
   const alerts = events.filter((e) => e.event_type === "alert");
 
@@ -522,7 +847,7 @@ app.get("/api/dashboard-summary", (req, res) => {
 });
 
 // GET ALL ALERTS IN A SPECIFIC FLOW GROUP
-app.get("/api/flow-details/:flowId", (req, res) => {
+app.get("/api/flow-details/:flowId", requireAuth, (req, res) => {
   const events = getCachedEvents();
   const flowId = req.params.flowId;
 
@@ -551,7 +876,7 @@ app.get("/api/flow-details/:flowId", (req, res) => {
 });
 
 // GET ALL ALERTS IN A DEDUPLICATION GROUP (signature-based grouping)
-app.get("/api/group-details", (req, res) => {
+app.get("/api/group-details", requireAuth, (req, res) => {
   const events = getCachedEvents();
   const { signature, src_ip, dest_ip, dest_port } = req.query;
 
@@ -595,35 +920,202 @@ app.get("/api/group-details", (req, res) => {
   });
 });
 
-app.get("/api/fastlog", (req, res) => res.json(parseFastLog()));
+app.get("/api/fastlog", requireAuth, (req, res) => res.json(parseFastLog()));
 
-app.get("/api/forensics", (req, res) => {
+// Event types that get correlated alongside an alert on the same flow.
+const CORRELATED_EVENT_TYPES = [
+  "flow",
+  "http",
+  "tls",
+  "dns",
+  "ssh",
+  "fileinfo",
+  "quic",
+  "dhcp",
+  "snmp",
+  "anomaly",
+];
+
+app.get("/api/forensics", requireAuth, (req, res) => {
   const events = getCachedEvents();
-  const { signature, src, dest } = req.query;
+  const { signature, src, dest, flow_id, timestamp } = req.query;
 
-  const filtered = events.filter((ev) => {
-    const sigMatch =
-      signature && ev.alert?.signature
-        ? ev.alert.signature.includes(signature)
-        : true;
-    const srcMatch = src ? ev.src_ip === src : true;
-    const destMatch = dest ? ev.dest_ip === dest : true;
-    return sigMatch && srcMatch && destMatch;
+  let matchConfidence;
+  let flowEvents;
+
+  if (flow_id) {
+    // Primary path: exact correlation by Suricata's own flow identifier.
+    matchConfidence = "flow_id";
+    const flowIdNum = Number(flow_id);
+    flowEvents = events.filter((ev) => ev.flow_id === flowIdNum);
+  } else {
+    // Legacy/fallback path: no flow_id available (e.g. an old bookmarked
+    // link). This can only approximate the right record since it matches
+    // on IP pair rather than the actual flow, so it's flagged as such.
+    matchConfidence = "heuristic";
+    flowEvents = events.filter((ev) => {
+      const sigMatch =
+        signature && ev.alert?.signature
+          ? ev.alert.signature === signature
+          : true;
+      const srcMatch = src ? ev.src_ip === src : true;
+      const destMatch = dest ? ev.dest_ip === dest : true;
+      return sigMatch && srcMatch && destMatch;
+    });
+  }
+
+  const alerts = flowEvents.filter((ev) => ev.event_type === "alert");
+
+  // Prefer the alert matching the requested signature (a flow can carry
+  // more than one distinct alert); fall back to the closest by timestamp,
+  // then to whichever alert we found first.
+  let anchor = null;
+  if (alerts.length > 0) {
+    anchor =
+      alerts.find((a) => !signature || a.alert?.signature === signature) ||
+      null;
+
+    if (!anchor && timestamp) {
+      const target = new Date(timestamp).getTime();
+      anchor = alerts.reduce((closest, a) => {
+        const t = new Date(a.timestamp).getTime();
+        const closestT = new Date(closest.timestamp).getTime();
+        return Math.abs(t - target) < Math.abs(closestT - target)
+          ? a
+          : closest;
+      }, alerts[0]);
+    }
+
+    if (!anchor) anchor = alerts[0];
+  }
+
+  const otherAlerts = anchor
+    ? alerts.filter((a) => a !== anchor)
+    : alerts;
+
+  const correlated = {};
+  for (const type of CORRELATED_EVENT_TYPES) {
+    correlated[type] = flowEvents.filter((ev) => ev.event_type === type);
+  }
+
+  res.json({
+    matchConfidence,
+    anchor,
+    otherAlerts,
+    correlated,
   });
-
-  res.json(filtered);
 });
 
-app.get("/api/geoip", (req, res) => {
+app.get("/api/threat-intel", requireAuth, async (req, res) => {
+  const cveId = normalizeCveId(req.query.cve);
+  const category = req.query.category || null;
+
+  if (!cveId && !category) {
+    return res.json({ ok: false, error: "cve or category required" });
+  }
+
+  const categoryTechniques = mapCategoryToAttack(category);
+
+  if (!cveId) {
+    // No CVE on this alert -- category/keyword mapping only, no NVD call.
+    return res.json({
+      ok: true,
+      cve: null,
+      attack: categoryTechniques,
+      exploitLinks: [],
+    });
+  }
+
+  try {
+    const cveData = await fetchCveFromNvd(cveId);
+    const cweTechniques = mapCwesToAttack(cveData.cweIds);
+    const attack = mergeAttackTechniques(cweTechniques, categoryTechniques);
+
+    res.json({
+      ok: true,
+      ...cveData,
+      attack,
+      exploitLinks: [
+        `https://www.exploit-db.com/search?cve=${encodeURIComponent(cveId)}`,
+        `https://github.com/search?q=${encodeURIComponent(cveId)}&type=repositories`,
+      ],
+    });
+  } catch (err) {
+    // Degrade gracefully: still return whatever the category fallback found.
+    res.json({
+      ok: false,
+      error: err.message,
+      cve: cveId,
+      attack: categoryTechniques,
+      exploitLinks: [
+        `https://www.exploit-db.com/search?cve=${encodeURIComponent(cveId)}`,
+      ],
+    });
+  }
+});
+
+// Classifies an IP as non-routable (private/loopback/link-local/reserved)
+// before handing it to geoip-lite, which just returns null for these with
+// no explanation -- indistinguishable, to the caller, from a public IP it
+// genuinely has no data for. Most alert source/dest IPs in a typical
+// eve.json are internal (RFC1918), so this is the common case, not an edge
+// case.
+function classifyNonRoutable(ip) {
+  if (!ip) return null;
+
+  if (ip.includes(":")) {
+    const lower = ip.toLowerCase();
+    if (lower === "::1") return "loopback";
+    if (lower.startsWith("fe80")) return "link-local";
+    if (/^f[cd][0-9a-f]{0,2}:/.test(lower)) return "private"; // fc00::/7 ULA
+    return null;
+  }
+
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255))
+    return null;
+  const [a, b] = parts;
+
+  if (ip === "0.0.0.0" || ip === "255.255.255.255") return "reserved";
+  if (a === 0) return "reserved";
+  if (a === 127) return "loopback";
+  if (a === 10) return "private";
+  if (a === 172 && b >= 16 && b <= 31) return "private";
+  if (a === 192 && b === 168) return "private";
+  if (a === 100 && b >= 64 && b <= 127) return "private"; // CGNAT
+  if (a === 169 && b === 254) return "link-local";
+  if (a >= 224 && a <= 239) return "reserved"; // multicast
+
+  return null;
+}
+
+app.get("/api/geoip", requireAuth, (req, res) => {
   const ip = req.query.ip;
   if (!ip) return res.json({ ok: false, error: "IP missing" });
+
+  const nonRoutable = classifyNonRoutable(ip);
+  if (nonRoutable) {
+    return res.json({ ok: true, geo: null, reason: nonRoutable });
+  }
+
   const geo = geoip.lookup(ip);
-  res.json({ ok: true, geo });
+  if (!geo) {
+    return res.json({ ok: true, geo: null, reason: "unresolved" });
+  }
+
+  // MaxMind's `area` is the accuracy radius in km for the returned lat/long.
+  // A large value (commonly 1000 for cloud/CDN ranges, where the database
+  // only actually knows the country) means the city/coordinates are a
+  // fallback guess, not a real pinpoint -- surfacing it lets the UI avoid
+  // rendering a fabricated-looking precise location.
+  const lowConfidence = !geo.area || geo.area >= 1000;
+
+  res.json({ ok: true, geo, reason: null, lowConfidence });
 });
 
 const VT_KEY = process.env.VT_KEY;
 
-app.get("/api/vt-lookup", async (req, res) => {
+app.get("/api/vt-lookup", requireAuth, async (req, res) => {
   if (!VT_KEY)
     return res.json({ ok: false, error: "VT_KEY missing in .env file" });
 
@@ -648,7 +1140,7 @@ app.get("/api/vt-lookup", async (req, res) => {
   }
 });
 
-app.get("/api/extract-pcap", (req, res) => {
+app.get("/api/extract-pcap", requireAuth, (req, res) => {
   const { src, dest } = req.query;
   if (!src || !dest)
     return res.status(400).json({ error: "src and dest required" });
@@ -673,5 +1165,8 @@ app.listen(PORT, () => {
   console.log(`   ├─ flow mode: Each session tracked separately`);
   console.log(`   ├─ signature mode: Aggregate by attack type`);
   console.log(`   └─ hybrid mode: Balanced approach`);
-  console.log(`⚠️  Authentication: DISABLED`);
+  console.log(
+    `🔐 Authentication: ${adminExists() ? "ENABLED (admin account set up)" : "ENABLED (no admin account yet — visit the app to create one)"}`
+  );
+  initAlertMonitor();
 });

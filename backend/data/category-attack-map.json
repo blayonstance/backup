@@ -1,0 +1,21 @@
+{
+  "_comment": "Heuristic fallback: Suricata/Emerging Threats alert.category (exact match, case-insensitive) -> ATT&CK technique guess. Used when no CVE/CWE-based mapping is available or resolves. Deliberately conservative -- generic/ambiguous categories (e.g. 'Generic Protocol Command Decode', 'Misc activity') are omitted rather than guessed, so the panel can honestly report 'no mapping found' instead of a low-confidence label.",
+  "Large Scale Information Leak": [{ "id": "T1592", "name": "Gather Victim Host Information" }],
+  "Potential Corporate Privacy Violation": [{ "id": "T1005", "name": "Data from Local System" }],
+  "Attempted Administrator Privilege Gain": [{ "id": "T1068", "name": "Exploitation for Privilege Escalation" }],
+  "Successful Administrator Privilege Gain": [{ "id": "T1068", "name": "Exploitation for Privilege Escalation" }],
+  "Attempted User Privilege Gain": [{ "id": "T1068", "name": "Exploitation for Privilege Escalation" }],
+  "Successful User Privilege Gain": [{ "id": "T1068", "name": "Exploitation for Privilege Escalation" }],
+  "Web Application Attack": [{ "id": "T1190", "name": "Exploit Public-Facing Application" }],
+  "Attempted Denial of Service": [{ "id": "T1499", "name": "Endpoint Denial of Service" }],
+  "Detection of a Denial of Service Attack": [{ "id": "T1498", "name": "Network Denial of Service" }],
+  "A Network Trojan was detected": [{ "id": "T1071", "name": "Application Layer Protocol" }],
+  "Malware Command and Control Activity Detected": [{ "id": "T1071.001", "name": "Web Protocols" }],
+  "Domain Observed Used for C2 Detected": [{ "id": "T1071", "name": "Application Layer Protocol" }],
+  "Exploit Kit Activity Detected": [{ "id": "T1189", "name": "Drive-by Compromise" }],
+  "Crypto Currency Mining Activity Detected": [{ "id": "T1496", "name": "Resource Hijacking" }],
+  "Attempted Login": [{ "id": "T1110", "name": "Brute Force" }],
+  "Default Login Attempt": [{ "id": "T1078", "name": "Valid Accounts" }],
+  "Suspicious Login Attempts": [{ "id": "T1110", "name": "Brute Force" }],
+  "SQL Injection": [{ "id": "T1190", "name": "Exploit Public-Facing Application" }]
+}

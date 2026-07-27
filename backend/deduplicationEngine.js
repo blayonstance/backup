@@ -1,6 +1,19 @@
 /* ─────────────────────────────────────────────────────────────
+   ⚠️ UNUSED — not imported by server.js or anywhere else.
+   The logic that actually runs live is a separately maintained
+   copy inline in server.js (createAlertKey/deduplicateAlerts near
+   the top of that file), which has since diverged from this one:
+   it tracks `allAlerts` per group (needed for the drill-down UI,
+   missing here) and anchors its time-window cutoff to the latest
+   alert timestamp in the dataset instead of `Date.now()` (this
+   file's version would return zero groups against a historical
+   eve.json, since every timestamp is far outside a `Date.now()`-
+   relative window). Keeping this file for reference only - if you
+   want to resurrect it, port server.js's fixes back into it first.
+   ─────────────────────────────────────────────────────────────
+
    ALERT DEDUPLICATION & AGGREGATION ENGINE (FLOW-AWARE)
-   
+
    This engine groups alerts intelligently based on network flows.
    Each unique flow (identified by flow_id) is treated separately
    to preserve visibility into distinct attack sessions.
