@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useEffect } from "react";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useLocation } from "react-router-dom";
 import {
   BarChart,
   Bar,
@@ -20,6 +20,7 @@ import {
   getRiskLevel,
 } from "./lib/severity";
 import { fetchAlertsPage, fetchDeduplicatedAlerts } from "./lib/api";
+import ForensicsDetails from "./ForensicsDetails";
 import { CATEGORY_GROUPS, OTHER_GROUP, getCategoryGroup } from "./lib/categoryLabels";
 
 // Fixed categorical order — never reassigned by rank, see dataviz palette.
@@ -73,6 +74,20 @@ function categorizeAlert(event) {
   return getCategoryGroup(event.alert?.category);
 }
 
+// Same ordering ForensicsDetails uses to compare the CVE's independent
+// CVSS rating against the row's detection-derived risk level. The chip
+// only shows when the CVE outranks the detection -- and it's framed as
+// "vulnerable service found" (a discovery), never as a scoring mismatch.
+const SEVERITY_RANK = { LOW: 0, MEDIUM: 1, HIGH: 2, CRITICAL: 3 };
+
+function cveOutranksDetection(cveIntel, riskLevel) {
+  const cveRank = SEVERITY_RANK[cveIntel?.severity];
+  const detectionRank = SEVERITY_RANK[riskLevel];
+  return (
+    cveRank !== undefined && detectionRank !== undefined && cveRank > detectionRank
+  );
+}
+
 // Builds a stable identifier for an alert row so we can re-find and
 // highlight it after returning from the forensics detail page.
 function getAlertKey(item) {
@@ -95,7 +110,6 @@ export default function AlertsView({ events = [], loading, dark = false }) {
     [OTHER_GROUP]: "#898781", // muted/axis token -- "Other" isn't a themed identity
   };
 
-  const navigate = useNavigate();
   const location = useLocation();
 
   const [activeView, setActiveView] = useState(
@@ -115,6 +129,11 @@ export default function AlertsView({ events = [], loading, dark = false }) {
   // docs/alerts-oom-blank-screen-todo.md).
   const [rawPageData, setRawPageData] = useState(null);
   const [selectedAlert, setSelectedAlert] = useState(null);
+  // Query string for the forensics slide-over. Opening detail no longer
+  // navigates away from /alerts, so the table's page/scroll/filter state
+  // survives for free (the highlight-on-return machinery still handles the
+  // routed /forensics deep-link case).
+  const [forensicsQuery, setForensicsQuery] = useState(null);
   const [expandedRows, setExpandedRows] = useState(new Set()); // ✨ NEW: track expanded rows
   const [page, setPage] = useState(location.state?.page || 1);
   const [highlightKey, setHighlightKey] = useState(
@@ -315,17 +334,20 @@ export default function AlertsView({ events = [], loading, dark = false }) {
     const timestamp = actualAlert.timestamp
       ? `&timestamp=${encodeURIComponent(actualAlert.timestamp)}`
       : "";
-    navigate(
-      `/forensics?signature=${signature}&src=${src}&dest=${dest}${flowId}${timestamp}`,
-      {
-        state: {
-          activeView,
-          page,
-          highlightKey: getAlertKey(alert),
-        },
-      }
+    setForensicsQuery(
+      `?signature=${signature}&src=${src}&dest=${dest}${flowId}${timestamp}`
     );
   };
+
+  // Escape closes the forensics drawer.
+  useEffect(() => {
+    if (!forensicsQuery) return;
+    const onKey = (e) => {
+      if (e.key === "Escape") setForensicsQuery(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [forensicsQuery]);
 
   return (
     <div className="min-h-screen">
@@ -822,6 +844,20 @@ export default function AlertsView({ events = [], loading, dark = false }) {
                               {alert.alert?.signature ||
                                 item.signature ||
                                 "N/A"}
+                              {cveOutranksDetection(item.cveIntel, riskLevel) && (
+                                <span
+                                  className="ml-2 inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold font-mono-data whitespace-nowrap align-middle"
+                                  style={{
+                                    color: "var(--status-warning)",
+                                    backgroundColor:
+                                      "color-mix(in srgb, var(--status-warning) 13%, transparent)",
+                                  }}
+                                  title={`${item.cveIntel.cve}: this rule detected a service carrying a vulnerability independently rated CVSS ${item.cveIntel.score ?? "?"} ${item.cveIntel.severity} — the row's ${riskLevel} level reflects the passive detection, not the CVE`}
+                                >
+                                  CVE {item.cveIntel.score ?? ""}{" "}
+                                  {item.cveIntel.severity}
+                                </span>
+                              )}
                             </td>
                             <td className="px-4 py-3 text-sm font-mono text-[var(--text-secondary)]">
                               {alert.src_ip || item.sourceIp || "N/A"}
@@ -1003,6 +1039,23 @@ export default function AlertsView({ events = [], loading, dark = false }) {
           </>
         )}
       </div>
+
+      {/* Forensics slide-over drawer */}
+      {forensicsQuery && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div
+            className="absolute inset-0 bg-black/50"
+            onClick={() => setForensicsQuery(null)}
+          />
+          <div className="relative w-full max-w-4xl h-full bg-[var(--bg)] shadow-2xl overflow-y-auto">
+            <ForensicsDetails
+              dark={dark}
+              search={forensicsQuery}
+              onClose={() => setForensicsQuery(null)}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Alert Details Modal */}
       {selectedAlert && (

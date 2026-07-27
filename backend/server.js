@@ -680,6 +680,49 @@ app.get("/api/alerts", requireAuth, (req, res) => {
 });
 
 // DEDICATED DEDUPLICATION ENDPOINT WITH FLOW INFO
+// Vulnerable-service intel for the alert list: if a group's rule carries a
+// CVE id, attach the NVD CVSS rating so the UI can flag rows where a
+// low-priority detection (e.g. a passive version-banner match) found a
+// seriously-rated vulnerability. Serves only what's already in cveCache --
+// a cache miss kicks off one background NVD fetch (deduped while in
+// flight) and the row picks the rating up on the next 30s poll, so this
+// route stays synchronous and never waits on NVD's unauthenticated rate
+// limit.
+const cveIntelInFlight = new Set();
+function getCveIntelCached(event) {
+  const alert = event?.alert;
+  if (!alert) return null;
+
+  let cveId = null;
+  for (const raw of alert.metadata?.cve || []) {
+    cveId = normalizeCveId(raw);
+    if (cveId) break;
+  }
+  if (!cveId && alert.signature) {
+    const m = alert.signature.match(/CVE[-_]\d{4}[-_]\d{4,}/i);
+    if (m) cveId = normalizeCveId(m[0]);
+  }
+  if (!cveId) return null;
+
+  const cached = cveCache.get(cveId);
+  if (cached && Date.now() - cached.cachedAt < CVE_CACHE_TTL) {
+    const cvss = cached.data.cvss;
+    return {
+      cve: cveId,
+      score: cvss?.score ?? null,
+      severity: cvss?.severity ?? null,
+    };
+  }
+
+  if (!cveIntelInFlight.has(cveId)) {
+    cveIntelInFlight.add(cveId);
+    fetchCveFromNvd(cveId)
+      .catch(() => {})
+      .finally(() => cveIntelInFlight.delete(cveId));
+  }
+  return null;
+}
+
 app.get("/api/alerts-deduplicated", requireAuth, (req, res) => {
   const events = getCachedEvents();
   const alerts = events.filter((e) => e.event_type === "alert");
@@ -729,6 +772,7 @@ app.get("/api/alerts-deduplicated", requireAuth, (req, res) => {
       occurrences: agg.occurrences,
       representativeAlert: agg.representativeAlert,
       allAlerts: agg.allAlerts, // ✨ ALL individual alerts for drill-down
+      cveIntel: getCveIntelCached(agg.representativeAlert),
     };
   });
 

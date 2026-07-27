@@ -53,7 +53,11 @@ const EMPTY_CORRELATED = {
   anomaly: [],
 };
 
-export default function ForensicsDetails({ dark = false }) {
+// Renders either as the routed /forensics page (params from the URL) or
+// embedded in AlertView's slide-over drawer: `search` overrides the URL
+// query string and `onClose` replaces Back-navigation with closing the
+// drawer, so the alert list underneath keeps its scroll/filter state.
+export default function ForensicsDetails({ dark = false, search = null, onClose = null }) {
   const location = useLocation();
   const navigate = useNavigate();
   const [data, setData] = useState(null);
@@ -74,8 +78,8 @@ export default function ForensicsDetails({ dark = false }) {
   const [openIntelKey, setOpenIntelKey] = useState(null);
 
   const params = useMemo(
-    () => new URLSearchParams(location.search),
-    [location.search]
+    () => new URLSearchParams(search ?? location.search),
+    [search, location.search]
   );
   const qSignature = params.get("signature") || "";
   const qSrc = params.get("src") || "";
@@ -471,11 +475,13 @@ export default function ForensicsDetails({ dark = false }) {
         <div className="flex-shrink-0 space-x-2">
           <button
             onClick={() =>
-              navigate("/alerts", { state: location.state || undefined })
+              onClose
+                ? onClose()
+                : navigate("/alerts", { state: location.state || undefined })
             }
             className="px-3 py-2 bg-gray-200 dark:bg-gray-800 rounded hover:shadow"
           >
-            Back
+            {onClose ? "Close" : "Back"}
           </button>
 
           {ev.src_ip && ev.dest_ip && (
