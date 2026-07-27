@@ -93,6 +93,11 @@ Other things worth knowing before starting the migration:
 9. Fix or explicitly re-flag `extract-pcap`'s command injection and the
    committed `.env` secrets as part of the same pass, rather than migrating
    around them.
+10. Build the faceted event search endpoint (`/api/events`) that the 2026-07
+    UI redesign depends on — full spec in the "Faceted event search" section
+    at the bottom of this file. This is the redesign's deferred "stage 4"
+    and is the first consumer of the DB that isn't a port of an existing
+    route, so design the schema/indexes with it in mind from the start.
 
 You are working on a Suricata-based network monitoring web app (RHEL
 deployment). Right now the backend reads Suricata's `eve.json` log directly
@@ -217,3 +222,91 @@ performance actually becomes a problem.
    scoring/coloring convention used by both `AlertView` and
    `ForensicsDetails`. Treat regressing either as a bug in the migration.
 6. Get a plan approved before touching schema or backend code.
+
+## Faceted event search (UI redesign "stage 4" — deferred to this migration)
+
+### Context (added 2026-07-27)
+
+A UI redesign shipped in stages on the `ui-redesign` branch (restore point:
+`main` @ tag `pre-ui-redesign`). Stages 1–3 are done: cool-slate design
+tokens in `frontend/src/index.css`, a lean two-group sidebar (Explore:
+Alerts/Fast log · System: Settings), and a triage-styled `AlertView.jsx`
+(Grouped/Raw segmented control, severity stripes + risk scores, category
+bars instead of a pie).
+
+The design decision that matters here: **per-protocol nav pages were
+deliberately removed in favor of one global search with facets.** The old
+sidebar concept had an entry per event type (DNS, HTTP, TLS, QUIC, mDNS,
+SNMP, DHCP, flow, fileinfo); the approved design replaces all of them with
+a topbar search box where `event: tls` (or a facet chip) narrows results to
+that protocol. The per-protocol view components (`DnsView.jsx`,
+`TlsView.jsx`, `HttpView.jsx`, etc.) still exist in the repo, unrouted —
+their purpose-built column layouts (JA3 hashes for TLS, queries/answers for
+DNS, etc.) should be reused as per-facet column renderers, not discarded
+for one generic table. `SearchView.jsx` is currently a stub page routed at
+`/search`; it becomes the results page.
+
+**Why this waits for Postgres:** searching/faceting across all ~244k events
+of every type cannot be built on `getCachedEvents()` (full-file parse into
+Node memory) without recreating the OOM class of bug this migration exists
+to fix. Don't build an interim file-backed version; build it DB-backed.
+
+### API contract to build: `GET /api/events`
+
+Query params (all optional, AND-combined):
+
+- `event_type` — the facet; exact match on one type (`alert`, `dns`, `tls`,
+  `http`, `flow`, `mdns`, `quic`, `dhcp`, `snmp`, `anomaly`, `fileinfo`,
+  `ssh`, `stats`). Omitted = all types.
+- `q` — free-text substring match, case-insensitive, over the human-searchable
+  text fields: `alert.signature`, `http.hostname`, `http.url`, `tls.sni`,
+  `quic.sni`, `dns.queries[].rrname`, `fileinfo.filename`, `dhcp.hostname`.
+  Also match CVE ids (users will paste `CVE-2024-6409`; signatures and
+  `alert.metadata.cve` carry them — normalize `_`/`-` like
+  `normalizeCveId()` in `server.js` does).
+- `src_ip`, `dest_ip` — exact match. `ip` — convenience param matching either.
+- `flow_id` — exact match (users paste these from forensics).
+- `from`, `to` — ISO timestamp range.
+- `page` / `pageSize` — same convention as `/api/alerts`: most-recent-first,
+  `pageSize` hard-capped at 200 server-side. Response shape mirrors
+  `/api/alerts`: `{ events, total, page, totalPages }`. `requireAuth`,
+  `credentials: "include"` — same as every other route.
+
+Also useful and cheap once DB-backed: `GET /api/event-type-counts`
+(`SELECT event_type, count(*) ... GROUP BY 1`) so facet chips and any nav
+badges can show live counts without a full scan (the sidebar currently only
+has an alerts count threaded from the paged alerts response).
+
+### Schema/index implications for `eve_events`
+
+On top of the indexes already planned (`event_type`, `timestamp`, `flow_id`,
+`(src_ip, dest_ip)`):
+
+- The `q` search should be backed by `pg_trgm` GIN index(es), not raw
+  unindexed `ILIKE`. Simplest robust approach: a generated/maintained
+  `search_text` text column concatenating the searchable fields listed above
+  at ingest time, with one trigram index on it — avoids a forest of
+  per-field expression indexes over JSONB paths. At ~244k rows either would
+  work; `search_text` stays simple as new event types add fields.
+- Facet + time queries are always `WHERE event_type = $1 ... ORDER BY
+  timestamp DESC LIMIT/OFFSET` — a composite `(event_type, timestamp DESC)`
+  index serves this better than two separate ones; consider it instead of
+  (not in addition to) the standalone `event_type` index.
+- Type-specific display columns (JA3, DNS answers, etc.) come out of the
+  JSONB payload per row at render time — no extra columns or indexes needed
+  for display, only for filtering.
+
+### Frontend work that pairs with it
+
+- Topbar search box (global, in `Navbar.jsx`) with facet-chip UI — typing
+  `event: tls` or clicking a suggested facet adds a chip; free text goes to
+  `q`. Enter navigates to `/search` with the query in URL params (so
+  searches are shareable/bookmarkable and survive refresh).
+- `SearchView.jsx` (stub today) renders the paged results: a lean common
+  column set (time, type, src → dst) plus per-facet columns pulled from the
+  existing protocol view components when a single `event_type` facet is
+  active.
+- Keep the design-system conventions from stages 1–3: `font-mono-data` for
+  all data values, severity conventions from `lib/severity.js` untouched,
+  facet chips styled like the mock (see the redesign artifact / this repo's
+  git history on `ui-redesign`).
