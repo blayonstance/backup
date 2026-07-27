@@ -10,7 +10,6 @@ const GROUPS = [
     label: "Explore",
     tabs: [
       { id: "alerts", label: "Alerts", route: "/alerts", countKey: "alerts" },
-      { id: "fastlog", label: "Fast log", route: "/fastlog" },
     ],
   },
   {
