@@ -4,38 +4,51 @@
    EXISTING ENDPOINTS (Unchanged - Backward Compatible)
 ═══════════════════════════════════════════════════════════════ */
 
-export async function fetchAllEvents() {
+// Fetches one page of alert events, most-recent-first. Replaces the old
+// fetchAllEvents(), which hit /api/alerts with no params and got back the
+// entire eve.json (every event type, no cap) -- the root cause of the
+// OOM/blank-screen bug, see docs/alerts-oom-blank-screen-todo.md.
+export async function fetchAlertsPage({ page = 1, pageSize = 20 } = {}) {
   try {
-    const res = await fetch("http://localhost:5000/api/alerts", {
+    const params = new URLSearchParams({
+      event_type: "alert",
+      page: String(page),
+      pageSize: String(pageSize),
+    });
+
+    const res = await fetch(`http://localhost:5000/api/alerts?${params}`, {
       method: "GET",
+      credentials: "include",
     });
 
     if (!res.ok) {
       console.error("Server responded with status:", res.status);
-      return [];
+      return null;
     }
 
-    const data = await res.json();
-    return Array.isArray(data) ? data : [];
+    return await res.json();
   } catch (err) {
-    console.error("Error fetching events:", err);
-    return [];
+    console.error("Error fetching alerts:", err);
+    return null;
   }
 }
 
-export async function fetchForensics({ signature, src, dest }) {
-  const q = new URLSearchParams({ signature, src, dest });
-  const res = await fetch(`http://localhost:5000/api/forensics?${q}`);
+export async function fetchForensics({ signature, src, dest, flow_id, timestamp }) {
+  const params = { signature, src, dest };
+  if (flow_id) params.flow_id = flow_id;
+  if (timestamp) params.timestamp = timestamp;
+  const q = new URLSearchParams(params);
+  const res = await fetch(`http://localhost:5000/api/forensics?${q}`, { credentials: "include" });
   return res.json();
 }
 
 export async function fetchGeoIP(ip) {
-  const res = await fetch(`http://localhost:5000/api/geoip?ip=${ip}`);
+  const res = await fetch(`http://localhost:5000/api/geoip?ip=${ip}`, { credentials: "include" });
   return res.json();
 }
 
 export async function fetchVT(hash) {
-  const res = await fetch(`http://localhost:5000/api/vt-lookup?hash=${hash}`);
+  const res = await fetch(`http://localhost:5000/api/vt-lookup?hash=${hash}`, { credentials: "include" });
   return res.json();
 }
 
@@ -64,7 +77,8 @@ export async function fetchDeduplicatedAlerts(options = {}) {
     });
 
     const res = await fetch(
-      `http://localhost:5000/api/alerts-deduplicated?${params}`
+      `http://localhost:5000/api/alerts-deduplicated?${params}`,
+      { credentials: "include" }
     );
 
     if (!res.ok) {
@@ -86,7 +100,7 @@ export async function fetchDeduplicatedAlerts(options = {}) {
  */
 export async function fetchFlowDetails(flowId) {
   try {
-    const res = await fetch(`http://localhost:5000/api/flow-details/${flowId}`);
+    const res = await fetch(`http://localhost:5000/api/flow-details/${flowId}`, { credentials: "include" });
 
     if (!res.ok) {
       console.error("Failed to fetch flow details:", res.status);
@@ -119,7 +133,8 @@ export async function fetchGroupDetails(params) {
     if (params.dest_port) queryParams.append("dest_port", params.dest_port);
 
     const res = await fetch(
-      `http://localhost:5000/api/group-details?${queryParams}`
+      `http://localhost:5000/api/group-details?${queryParams}`,
+      { credentials: "include" }
     );
 
     if (!res.ok) {
@@ -140,7 +155,7 @@ export async function fetchGroupDetails(params) {
  */
 export async function fetchDashboardSummary() {
   try {
-    const res = await fetch("http://localhost:5000/api/dashboard-summary");
+    const res = await fetch("http://localhost:5000/api/dashboard-summary", { credentials: "include" });
 
     if (!res.ok) {
       console.error("Failed to fetch dashboard summary:", res.status);
@@ -163,7 +178,8 @@ export async function fetchAlertDetail(timestamp) {
   try {
     const encodedTimestamp = encodeURIComponent(timestamp);
     const res = await fetch(
-      `http://localhost:5000/api/alert-detail/${encodedTimestamp}`
+      `http://localhost:5000/api/alert-detail/${encodedTimestamp}`,
+      { credentials: "include" }
     );
 
     if (!res.ok) {
@@ -175,5 +191,22 @@ export async function fetchAlertDetail(timestamp) {
   } catch (err) {
     console.error("Error fetching alert detail:", err);
     return null;
+  }
+}
+
+/**
+ * Send a test email to the configured notification address, bypassing
+ * alertMonitor's scan loop -- confirms the Gmail credentials + address work.
+ * @returns {Promise<Object>} { ok, error? }
+ */
+export async function sendTestEmail() {
+  try {
+    const res = await fetch("http://localhost:5000/api/admin/test-email", {
+      method: "POST",
+      credentials: "include",
+    });
+    return await res.json();
+  } catch (err) {
+    return { ok: false, error: "Connection error" };
   }
 }
